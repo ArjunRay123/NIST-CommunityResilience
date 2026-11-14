@@ -36,3 +36,16 @@ Install the local embedding and language models:
 ollama pull embeddinggemma
 ollama pull llama3.2:3b
 ```
+
+Ollama is required only for the local RAG assistant. Skip these two commands if you are only reproducing the homepage-accessibility figure.
+
+## 4. Reproduce the homepage-accessibility figure
+
+The figure-instruction notebook is [Reproduce_USCityURL_Accessibility.ipynb](Reproduce_USCityURL_Accessibility.ipynb). It uses the committed audit CSV and does not crawl websites.
+
+1. Confirm the `nist-resilience` environment from section 3 is active.
+2. Open `Reproduce_USCityURL_Accessibility.ipynb` from the repository root.
+3. Select that Python environment and click **Run All**.
+4. Confirm `figures/USCityURL_Accessibility.png` was created.
+
+The notebook reads `datasets_USCityPipeline/USCityURL_audit.csv`. No internet connection is required after the Python packages are installed.
