@@ -1,8 +1,5 @@
-# macOS / Windows
+# OS metadata
 .DS_Store
-Thumbs.db
-
-# Windows
 Thumbs.db
 Desktop.ini
 

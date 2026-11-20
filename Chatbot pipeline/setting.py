@@ -4,8 +4,8 @@ from pathlib import Path
 
 
 # Data and storage
-PROJECT_ROOT = Path(__file__).resolve().parent
-SETTING_FILE = PROJECT_ROOT / "setting.py"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SETTING_FILE = Path(__file__).resolve()
 USCITYURL_SOURCE_URL = "https://raw.githubusercontent.com/caimeng2/UScityURL/master/UScityURL.csv"
 AUDIT_CSV = PROJECT_ROOT / "datasets_USCityPipeline" / "USCityURL_audit.csv"
 PIPELINE_CSV = PROJECT_ROOT / "datasets_USCityPipeline" / "USCityURL_Pipeline.csv"
@@ -15,7 +15,7 @@ CHROMA_DIR = PERSISTENT_DIR / "chroma"
 DOCUMENT_CACHE_DIR = PERSISTENT_DIR / "document_cache"
 EMBED_MODEL_FILE = PERSISTENT_DIR / "embedding_model.txt"
 BUILD_STATE_FILE = PERSISTENT_DIR / "build_state.json"
-MAIN_LOCK_FILE = PERSISTENT_DIR / "main.lock"
+MAIN_LOCK_FILE = PERSISTENT_DIR / "app.lock"
 COLLECTION_NAME = "uscityurl_municipal_content"
 
 # State names and municipality names are both accepted. "City, State" disambiguates.
@@ -24,8 +24,8 @@ COLLECTION_NAME = "uscityurl_municipal_content"
 
 # Use () to select nothing. Use ("all",) to disable keyword filtering.
 # Multiple named keywords use OR matching.
-INDEX_PLACES = ()
-KEYWORDS = ()
+INDEX_PLACES = ('Springfield, Florida', 'Springfield, Georgia', 'Springfield, Illinois', 'Springfield, Kentucky', 'Springfield, Louisiana', 'Springfield, Massachusetts', 'Springfield, Michigan', 'Springfield, Minnesota', 'Springfield, Missouri', 'Springfield, Nebraska', 'Springfield, Ohio', 'Springfield, Oregon', 'Springfield, South Carolina', 'Springfield, Tennessee')
+KEYWORDS = ('all',)
 
 # Local Ollama models
 DEFAULT_EMBED_MODEL = "embeddinggemma"

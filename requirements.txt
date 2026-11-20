@@ -1,10 +1,8 @@
 # Notebook runtime
 jupyter
 
-# Data analysis and TraCR Excel metadata
+# Data analysis
 pandas
-numpy
-openpyxl
 
 # Plotting
 matplotlib
@@ -19,6 +17,7 @@ nltk
 
 # Local RAG, Ollama embeddings, and persistent Chroma storage
 langchain-chroma
+langchain-core
 langchain-ollama
 langchain-text-splitters
 filelock

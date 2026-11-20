@@ -1004,7 +1004,7 @@ def rebuild_database_if_needed(embed_model: str = DEFAULT_EMBED_MODEL) -> dict:
     if remaining:
         raise RuntimeError(
             f"The persistent database is incomplete: {remaining:,} municipalities "
-            "failed or remain missing. Run main.py --update to retry them."
+            "failed or remain missing. Run app.py --update to retry them."
         )
     return final_state
 
@@ -1014,7 +1014,7 @@ def verify_database_ready(embed_model: str = DEFAULT_EMBED_MODEL) -> None:
     if not has_index_configuration():
         raise RuntimeError(
             "INDEX_PLACES and KEYWORDS must both contain a value. Add them with "
-            "python main.py --place PLACE --keyword KEYWORD."
+            "python app.py --place PLACE --keyword KEYWORD."
         )
     registry = load_registry()
     model_matches = (
@@ -1027,7 +1027,7 @@ def verify_database_ready(embed_model: str = DEFAULT_EMBED_MODEL) -> None:
     if not ready:
         raise RuntimeError(
             "Persistent_db has no usable embeddings. Run every cell in "
-            "USCityURL_Dataset.ipynb or run: python main.py --update"
+            "Analysis Notebooks/USCityURL_Dataset.ipynb or run: python app.py --update"
         )
 
 
@@ -1083,7 +1083,7 @@ def resolve_scope(question: str) -> tuple[pd.DataFrame, str, list[str]]:
         usable, ["GEOID", "MUNICIPALITY", "STATE", "WEBSITE_URL"]
     ].copy()
     if cities.empty:
-        raise ValueError("No current municipalities are indexed. Run main.py --update.")
+        raise ValueError("No current municipalities are indexed. Run app.py --update.")
 
     all_cities = pd.read_csv(PIPELINE_CSV, dtype={"GEOID": str})
     # The audit includes municipalities excluded from the pipeline (for

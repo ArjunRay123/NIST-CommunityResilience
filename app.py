@@ -1,6 +1,13 @@
 """Terminal entry point for the local USCityURL municipal RAG assistant."""
 
 import argparse
+import sys
+from pathlib import Path
+
+# The RAG implementation is kept in its own workflow directory while this
+# root-level file remains the command-line entry point.
+CHATBOT_PIPELINE_DIR = Path(__file__).resolve().parent / "Chatbot pipeline"
+sys.path.insert(0, str(CHATBOT_PIPELINE_DIR))
 
 from filelock import FileLock, Timeout
 
@@ -130,5 +137,5 @@ if __name__ == "__main__":
             main()
     except Timeout:
         raise SystemExit(
-            "Another main.py session is already running. Exit that session first."
+            "Another app.py session is already running. Exit that session first."
         ) from None
