@@ -14,27 +14,35 @@ from filelock import FileLock, Timeout
 from rag import (
     DEFAULT_EMBED_MODEL,
     DEFAULT_LLM_MODEL,
+    WorkingIndicator,
     add_keyword_to_settings,
     add_place_to_settings,
     answer_question,
     has_index_configuration,
     open_vector_store,
-    rebuild_database_if_needed,
-    reset_database_and_settings,
+    resolve_refresh_pairs,
     resolve_scope,
+    start_new_database,
+    sync_database_if_needed,
     verify_database_ready,
-    verify_ollama_model,
+    verify_ollama_models,
+    warm_scope_resolver,
 )
 from setting import MAIN_LOCK_FILE, PERSISTENT_DIR
 
 
 def main() -> None:
-    """Verify the notebook-built database, then answer scoped questions."""
+    """Incrementally update requested coverage, then answer scoped questions."""
     parser = argparse.ArgumentParser(description="Local USCityURL municipal RAG assistant")
     parser.add_argument(
-        "--update",
+        "--new",
         action="store_true",
-        help="clear the persistent index and settings before applying add flags",
+        help="delete generated RAG data and reset the saved place and keyword scope",
+    )
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="recrawl a saved scope; omitted place or keyword dimensions mean all saved values",
     )
     parser.add_argument(
         "--add-place", "--place",
@@ -54,48 +62,64 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    should_update = args.update
-    if args.update:
-        reset_database_and_settings()
-        print("Cleared the persistent database, INDEX_PLACES, and KEYWORDS.")
+    if args.new and args.refresh:
+        parser.error("--new and --refresh cannot be used together")
 
-    for place in args.places:
+    if args.new:
+        start_new_database()
+        print("Cleared the persistent database and reset all places and keywords.")
+
+    refresh_pairs: set[tuple[str, str]] = set()
+    if args.refresh:
         try:
-            added = add_place_to_settings(place)
-            should_update = True
-            print(f"{'Added' if added else 'Already present'}: {place}")
-        except ValueError:
-            print(
-                f"Could not add {place}: it does not exist in the pipeline CSV. "
-                "Continuing to question mode."
+            refresh_pairs = resolve_refresh_pairs(
+                tuple(args.places), tuple(args.keywords)
             )
-    for keyword in args.keywords:
-        try:
-            added = add_keyword_to_settings(keyword)
-            should_update = True
-            print(f"{'Added keyword' if added else 'Keyword already present'}: {keyword}")
         except ValueError as error:
-            print(f"Could not add keyword: {error}. Continuing to question mode.")
+            parser.error(str(error))
+        print(f"Selected {len(refresh_pairs):,} saved place-keyword pair(s) for refresh.")
+
+    if not args.refresh:
+        for place in args.places:
+            try:
+                added = add_place_to_settings(place)
+                print(f"{'Added' if added else 'Already present'}: {place}")
+            except ValueError:
+                print(
+                    f"Could not add {place}: it does not exist in the live USCityURL source. "
+                    "Continuing to question mode."
+                )
+        for keyword in args.keywords:
+            try:
+                added = add_keyword_to_settings(keyword)
+                print(f"{'Added keyword' if added else 'Keyword already present'}: {keyword}")
+            except ValueError as error:
+                print(f"Could not add keyword: {error}. Continuing to question mode.")
+
+    should_update = bool(args.places or args.keywords or refresh_pairs)
 
     if not has_index_configuration():
         if should_update:
-            rebuild_database_if_needed(DEFAULT_EMBED_MODEL)
+            sync_database_if_needed(DEFAULT_EMBED_MODEL)
         print(
             "Persistent database is empty. Add at least one place and one keyword, "
             "or use 'all' for an unfiltered scope."
         )
         return
 
-    verify_ollama_model(DEFAULT_EMBED_MODEL)
+    verify_ollama_models(DEFAULT_EMBED_MODEL, DEFAULT_LLM_MODEL)
 
     # Add flags persist their values in setting.py before synchronizing the
     # newly requested place-keyword coverage.
     if should_update:
-        rebuild_database_if_needed(DEFAULT_EMBED_MODEL)
+        sync_database_if_needed(
+            DEFAULT_EMBED_MODEL,
+            refresh_pairs=refresh_pairs,
+        )
     else:
         verify_database_ready(DEFAULT_EMBED_MODEL)
-    verify_ollama_model(DEFAULT_LLM_MODEL)
     vector_store = open_vector_store(DEFAULT_EMBED_MODEL)
+    warm_scope_resolver()
 
     print("Persistent database is current. Ask a question, or type 'exit'.")
 
@@ -114,13 +138,14 @@ def main() -> None:
         for place in missing_context:
             print(f"No context available for {place}; skipping it.")
         print(f"Geographic scope: {scope_label} ({len(cities):,} municipalities)")
-        answer, sources = answer_question(
-            vector_store,
-            cities,
-            scope_label,
-            question,
-            llm_model=DEFAULT_LLM_MODEL,
-        )
+        with WorkingIndicator():
+            answer, sources = answer_question(
+                vector_store,
+                cities,
+                scope_label,
+                question,
+                llm_model=DEFAULT_LLM_MODEL,
+            )
         print(f"\nAnswer:\n{answer}")
         if sources:
             print("\nRetrieved sources:")

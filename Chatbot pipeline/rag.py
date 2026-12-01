@@ -10,14 +10,16 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
-from threading import Semaphore
+from threading import Event, Lock, Semaphore, Thread
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
@@ -33,7 +35,6 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from nltk.stem import SnowballStemmer
 
 from setting import (
-    AUDIT_CSV,
     BROAD_FETCH_K,
     BROAD_FETCH_MULTIPLIER,
     BROAD_MAX_CHUNKS_PER_MUNICIPALITY,
@@ -51,6 +52,7 @@ from setting import (
     EMBED_MODEL_FILE,
     INDEX_PLACES,
     KEYWORDS,
+    MAIN_LOCK_FILE,
     MAX_DOCUMENT_BYTES,
     MAX_EMBEDDING_WORKERS,
     MAX_HTTP_CONNECTIONS,
@@ -63,8 +65,8 @@ from setting import (
     OLLAMA_KEEP_ALIVE_SECONDS,
     OLLAMA_MAX_LOADED_MODELS,
     OLLAMA_NUM_PARALLEL,
+    PAIR_MANIFEST_FILE,
     PERSISTENT_DIR,
-    PIPELINE_CSV,
     REQUEST_DELAY,
     REQUEST_TIMEOUT,
     REGISTRY_SAVE_INTERVAL,
@@ -72,6 +74,7 @@ from setting import (
     SETTING_FILE,
     STATUS_CSV,
     TOP_K,
+    USCITYURL_SOURCE_URL,
     USER_AGENT,
 )
 
@@ -79,6 +82,16 @@ EMBEDDING_SEMAPHORE = Semaphore(MAX_EMBEDDING_WORKERS)
 HTTP_SEMAPHORE = Semaphore(MAX_HTTP_CONNECTIONS)
 ALL_KEYWORDS_MARKER = "all"
 ENGLISH_STEMMER = SnowballStemmer("english")
+# MuPDF can repair some malformed PDFs while printing the same low-level xref
+# diagnostic dozens of times. Real extraction exceptions are still caught and
+# recorded by fetch_crawl_page(), so suppress only the library's console spam.
+pymupdf.TOOLS.mupdf_display_errors(False)
+pymupdf.TOOLS.mupdf_display_warnings(False)
+_REGISTRY_CACHE_KEY: tuple[str, int, int, int] | None = None
+_REGISTRY_CACHE: pd.DataFrame | None = None
+_PLACE_MATCHER_KEY: tuple[str, int] | None = None
+_PLACE_MATCHER: re.Pattern | None = None
+_PLACE_NAMES: dict[str, str] = {}
 
 # These variables configure an Ollama server started from this process. The
 # per-request keep_alive values below also work when the Ollama app is already
@@ -86,6 +99,63 @@ ENGLISH_STEMMER = SnowballStemmer("english")
 os.environ["OLLAMA_KEEP_ALIVE"] = OLLAMA_KEEP_ALIVE
 os.environ["OLLAMA_MAX_LOADED_MODELS"] = str(OLLAMA_MAX_LOADED_MODELS)
 os.environ["OLLAMA_NUM_PARALLEL"] = str(OLLAMA_NUM_PARALLEL)
+
+
+class WorkingIndicator:
+    """Display a readable one-to-three-dot animation during slow terminal work."""
+
+    def __init__(self, label: str = "Working", interval: float = 0.45, stream=None):
+        self.label = label
+        self.interval = interval
+        self.stream = stream or sys.stdout
+        self._stop = Event()
+        self._lock = Lock()
+        self._thread: Thread | None = None
+        self._dots = 1
+        self._interactive = bool(
+            getattr(self.stream, "isatty", lambda: False)()
+        )
+
+    def _clear_locked(self) -> None:
+        self.stream.write("\r" + " " * (len(self.label) + 3) + "\r")
+        self.stream.flush()
+
+    def _render_locked(self) -> None:
+        self._clear_locked()
+        self.stream.write(self.label + "." * self._dots)
+        self.stream.flush()
+
+    def _animate(self) -> None:
+        while not self._stop.is_set():
+            with self._lock:
+                self._render_locked()
+                self._dots = self._dots % 3 + 1
+            self._stop.wait(self.interval)
+
+    def __enter__(self) -> WorkingIndicator:
+        if self._interactive:
+            self._thread = Thread(target=self._animate, daemon=True)
+            self._thread.start()
+        else:
+            print(f"{self.label}...", file=self.stream, flush=True)
+        return self
+
+    def write(self, message: str) -> None:
+        """Print progress without letting the animation overwrite the message."""
+        with self._lock:
+            if self._interactive:
+                self._clear_locked()
+            print(message, file=self.stream, flush=True)
+            if self._interactive and not self._stop.is_set():
+                self._render_locked()
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+        if self._interactive:
+            with self._lock:
+                self._clear_locked()
 
 
 def utc_now() -> str:
@@ -118,6 +188,30 @@ def is_same_official_domain(url: str, official_host: str) -> bool:
     """Keep the crawl on the official host and its subdomains."""
     candidate_host = host_key(url)
     return candidate_host == official_host or candidate_host.endswith(f".{official_host}")
+
+
+def resolve_official_homepage(session: requests.Session, start_url: str) -> str:
+    """Adopt a successful homepage redirect before enforcing domain limits."""
+    try:
+        # GET is more broadly supported than HEAD by municipal servers. Stream
+        # the response because only the verified final URL is needed here; the
+        # asynchronous crawler downloads and caches the page body afterward.
+        response = session.get(
+            start_url,
+            allow_redirects=True,
+            stream=True,
+            timeout=REQUEST_TIMEOUT,
+        )
+    except requests.RequestException:
+        return start_url
+
+    try:
+        final_url = normalize_url(str(response.url))
+        if response.ok and response.history and final_url:
+            return final_url
+        return start_url
+    finally:
+        response.close()
 
 
 def robots_policy(session: requests.Session, base_url: str) -> RobotFileParser | None:
@@ -184,24 +278,36 @@ def keyword_root(keyword: str) -> str:
     )
 
 
-def normalized_keywords(keywords: tuple[str, ...] | list[str]) -> tuple[str, ...]:
-    """Canonicalize keyword families while preserving their original order."""
+@lru_cache(maxsize=256)
+def _normalized_keyword_tuple(keywords: tuple[str, ...]) -> tuple[str, ...]:
+    """Cache canonical keyword families used repeatedly during a crawl."""
     return tuple(dict.fromkeys(
         root for keyword in keywords if (root := keyword_root(str(keyword)))
     ))
 
 
-def keyword_matches(keywords: tuple[str, ...], *values: str) -> bool:
-    """Match keyword families in URLs, titles, anchor text, or page text."""
-    keyword_phrases = [root.split() for root in normalized_keywords(keywords)]
-    if not keyword_phrases or [ALL_KEYWORDS_MARKER] in keyword_phrases:
+def normalized_keywords(keywords: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Canonicalize keyword families while preserving their original order."""
+    return _normalized_keyword_tuple(tuple(str(keyword) for keyword in keywords))
+
+
+@lru_cache(maxsize=256)
+def _keyword_phrases(keywords: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
+    return tuple(tuple(root.split()) for root in normalized_keywords(keywords))
+
+
+def keyword_phrases_match(
+    keyword_phrases: tuple[tuple[str, ...], ...],
+    value_tokens: tuple[tuple[str, ...], ...],
+) -> bool:
+    """Match normalized phrases against already-tokenized candidate values."""
+    if not keyword_phrases or (ALL_KEYWORDS_MARKER,) in keyword_phrases:
         return True
 
     # Stem both sides for grammatical variants. A candidate token may also
     # begin with a keyword stem, so generic compounds such as "floodplain" and
     # "stormwater" match "flood" and "storm" without word-specific rules.
-    for value in values:
-        value_tokens = keyword_root(str(value)).split()
+    for tokens in value_tokens:
         for phrase in keyword_phrases:
             phrase_length = len(phrase)
             if any(
@@ -210,13 +316,22 @@ def keyword_matches(keywords: tuple[str, ...], *values: str) -> bool:
                     or (len(keyword) >= 4 and candidate.startswith(keyword))
                     for keyword, candidate in zip(
                         phrase,
-                        value_tokens[index:index + phrase_length],
+                        tokens[index:index + phrase_length],
                     )
                 )
-                for index in range(len(value_tokens) - phrase_length + 1)
+                for index in range(len(tokens) - phrase_length + 1)
             ):
                 return True
     return False
+
+
+def keyword_matches(keywords: tuple[str, ...], *values: str) -> bool:
+    """Match keyword families in URLs, titles, anchor text, or page text."""
+    phrases = _keyword_phrases(tuple(str(keyword) for keyword in keywords))
+    if not phrases or (ALL_KEYWORDS_MARKER,) in phrases:
+        return True
+    tokens = tuple(tuple(keyword_root(str(value)).split()) for value in values)
+    return keyword_phrases_match(phrases, tokens)
 
 
 def keyword_seed_urls(start_url: str, keywords: tuple[str, ...]) -> list[str]:
@@ -526,9 +641,14 @@ def crawl_municipality(
     if not start_url:
         raise ValueError(f"Invalid municipal homepage: {homepage}")
 
-    official_host = host_key(start_url)
     with requests.Session() as session:
         session.headers.update({"User-Agent": USER_AGENT})
+        # Some source URLs are official aliases that redirect to a different
+        # current domain, such as tampagov.net -> tampa.gov. Resolve that one
+        # trusted entry point first, then keep every subsequent request on the
+        # verified final host and its subdomains.
+        start_url = resolve_official_homepage(session, start_url)
+        official_host = host_key(start_url)
         robots = robots_policy(session, start_url)
         # Sitemap filtering avoids downloading thousands of unrelated pages.
         # The homepage remains a discovery seed for matching anchor text.
@@ -557,13 +677,21 @@ def crawl_municipality(
 
 def load_registry() -> pd.DataFrame:
     """Load the municipality freshness registry maintained by this module."""
+    global _REGISTRY_CACHE, _REGISTRY_CACHE_KEY
     if not STATUS_CSV.exists():
         raise FileNotFoundError(
-            f"Missing {STATUS_CSV}. Run USCityURL_Dataset.ipynb first."
+            f"Missing {STATUS_CSV}. Add a place and keyword with app.py first."
         )
+    stat = STATUS_CSV.stat()
+    cache_key = (
+        str(STATUS_CSV.resolve()), stat.st_ino, stat.st_mtime_ns, stat.st_size,
+    )
+    if _REGISTRY_CACHE_KEY == cache_key and _REGISTRY_CACHE is not None:
+        return _REGISTRY_CACHE.copy()
+
     registry = pd.read_csv(STATUS_CSV, dtype={"GEOID": str})
     for column in (
-        "MUNICIPALITY", "STATE", "WEBSITE_URL", "CSV_HASH",
+        "MUNICIPALITY", "STATE", "WEBSITE_URL", "SOURCE_HASH",
         "RAG_STATUS", "INDEXED_KEYWORDS", "INDEXED_AT", "LAST_ERROR",
     ):
         if column not in registry.columns:
@@ -575,31 +703,106 @@ def load_registry() -> pd.DataFrame:
         registry[column] = pd.to_numeric(
             registry[column], errors="coerce"
         ).fillna(0).astype(int)
+    _REGISTRY_CACHE_KEY = cache_key
+    _REGISTRY_CACHE = registry.copy()
     return registry
 
 
 def save_registry(registry: pd.DataFrame) -> None:
     """Write registry changes atomically so an interruption does not truncate it."""
+    global _REGISTRY_CACHE, _REGISTRY_CACHE_KEY
     PERSISTENT_DIR.mkdir(parents=True, exist_ok=True)
     temporary_path = STATUS_CSV.with_suffix(".tmp")
     registry.to_csv(temporary_path, index=False)
     temporary_path.replace(STATUS_CSV)
+    stat = STATUS_CSV.stat()
+    _REGISTRY_CACHE_KEY = (
+        str(STATUS_CSV.resolve()), stat.st_ino, stat.st_mtime_ns, stat.st_size,
+    )
+    _REGISTRY_CACHE = registry.copy()
 
 
-def pipeline_snapshot() -> tuple[pd.DataFrame, str]:
-    """Load, validate, and hash the actual pipeline CSV."""
-    cities = pd.read_csv(PIPELINE_CSV, dtype={"GEOID": str})
+def load_pair_manifest() -> dict[str, dict[str, set[str]]]:
+    """Load chunk membership for each municipality-keyword pair."""
+    try:
+        payload = json.loads(PAIR_MANIFEST_FILE.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return {}
+    if payload.get("version") != 1 or not isinstance(payload.get("pairs"), dict):
+        return {}
+    return {
+        str(geoid): {
+            str(keyword): {str(chunk_id) for chunk_id in chunk_ids}
+            for keyword, chunk_ids in keywords.items()
+            if isinstance(chunk_ids, list)
+        }
+        for geoid, keywords in payload["pairs"].items()
+        if isinstance(keywords, dict)
+    }
+
+
+def save_pair_manifest(manifest: dict[str, dict[str, set[str]]]) -> None:
+    """Atomically save deterministic municipality-keyword chunk membership."""
+    PERSISTENT_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "pairs": {
+            geoid: {
+                keyword: sorted(chunk_ids)
+                for keyword, chunk_ids in sorted(keywords.items())
+            }
+            for geoid, keywords in sorted(manifest.items())
+            if keywords
+        },
+    }
+    temporary_path = PAIR_MANIFEST_FILE.with_suffix(".tmp")
+    temporary_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n")
+    temporary_path.replace(PAIR_MANIFEST_FILE)
+
+
+def replace_pair_chunk_memberships(
+    city_manifest: dict[str, set[str]],
+    refreshed_pairs: dict[str, set[str]],
+) -> set[str]:
+    """Replace selected pair memberships and return now-unreferenced chunk IDs."""
+    obsolete_ids: set[str] = set()
+    for keyword, current_ids in refreshed_pairs.items():
+        obsolete_ids.update(city_manifest.get(keyword, set()) - current_ids)
+        city_manifest[keyword] = current_ids
+    referenced_ids = set().union(*city_manifest.values()) if city_manifest else set()
+    return obsolete_ids.difference(referenced_ids)
+
+
+@lru_cache(maxsize=1)
+def source_snapshot() -> tuple[pd.DataFrame, str]:
+    """Download, validate, normalize, and hash the live USCityURL registry once."""
+    response = requests.get(
+        USCITYURL_SOURCE_URL,
+        headers={"User-Agent": USER_AGENT},
+        timeout=REQUEST_TIMEOUT,
+    )
+    response.raise_for_status()
+    cities = pd.read_csv(io.BytesIO(response.content), dtype={"GEOID": str})
     required = ["GEOID", "MUNICIPALITY", "STATE", "WEBSITE_URL"]
     missing_columns = set(required).difference(cities.columns)
     if missing_columns:
-        raise ValueError(f"Pipeline CSV is missing columns: {sorted(missing_columns)}")
+        raise ValueError(f"USCityURL source is missing columns: {sorted(missing_columns)}")
     cities = cities[required].copy()
+    cities["GEOID"] = cities["GEOID"].fillna("").astype(str).str.strip()
+    cities["MUNICIPALITY"] = cities["MUNICIPALITY"].fillna("").astype(str).str.strip()
+    cities["STATE"] = cities["STATE"].fillna("").astype(str).str.strip()
+    cities["WEBSITE_URL"] = cities["WEBSITE_URL"].apply(
+        lambda value: normalize_url(value) or ""
+    )
+    if cities[["GEOID", "MUNICIPALITY", "STATE"]].eq("").any().any():
+        raise ValueError("USCityURL source contains missing municipality identifiers.")
     if cities["GEOID"].duplicated().any():
-        raise ValueError("Pipeline CSV contains duplicate GEOIDs.")
+        raise ValueError("USCityURL source contains duplicate GEOIDs.")
+    cities = cities.sort_values(["STATE", "MUNICIPALITY", "GEOID"]).reset_index(drop=True)
 
-    csv_text = cities.to_csv(index=False, lineterminator="\n")
-    current_hash = hashlib.sha256(csv_text.encode("utf-8")).hexdigest()
-    return cities, current_hash
+    source_text = cities.to_csv(index=False, lineterminator="\n")
+    current_hash = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+    return cities.copy(), current_hash
 
 
 def select_configured_places(
@@ -614,6 +817,8 @@ def select_configured_places(
         return cities.copy()
 
     selected_geoids: set[str] = set()
+    municipality_keys = cities["MUNICIPALITY"].astype(str).str.casefold()
+    state_keys = cities["STATE"].astype(str).str.casefold()
     for place in active_places:
         text = str(place).strip()
         # "City, State" selects one municipality. A bare municipality name may
@@ -621,14 +826,12 @@ def select_configured_places(
         if "," in text:
             municipality, state = (part.strip().casefold() for part in text.split(",", 1))
             matches = cities.loc[
-                cities["MUNICIPALITY"].astype(str).str.casefold().eq(municipality)
-                & cities["STATE"].astype(str).str.casefold().eq(state)
+                municipality_keys.eq(municipality) & state_keys.eq(state)
             ]
         else:
             key = text.casefold()
             matches = cities.loc[
-                cities["STATE"].astype(str).str.casefold().eq(key)
-                | cities["MUNICIPALITY"].astype(str).str.casefold().eq(key)
+                state_keys.eq(key) | municipality_keys.eq(key)
             ]
         if matches.empty:
             raise ValueError(f"INDEX_PLACES entry matched no municipality or state: {place}")
@@ -660,6 +863,11 @@ def explicit_place_settings(
 ) -> tuple[str, ...]:
     """Expand municipality selectors to explicit City, State setting entries."""
     explicit: list[str] = []
+    seen: set[str] = set()
+    state_names = {
+        str(state).casefold(): str(state)
+        for state in cities["STATE"].dropna().unique()
+    }
     for place in places:
         cleaned = str(place).strip()
         if not cleaned:
@@ -669,11 +877,9 @@ def explicit_place_settings(
 
         # State selectors stay compact. Municipality selectors expand to every
         # same-named municipality so setting.py shows the exact indexed scope.
-        state_matches = cities.loc[
-            cities["STATE"].astype(str).str.casefold().eq(cleaned.casefold())
-        ]
-        if "," not in cleaned and not state_matches.empty:
-            resolved = [str(state_matches.iloc[0]["STATE"])]
+        state_name = state_names.get(cleaned.casefold())
+        if "," not in cleaned and state_name is not None:
+            resolved = [state_name]
         else:
             matches = select_configured_places(cities, (cleaned,))
             resolved = [
@@ -682,15 +888,17 @@ def explicit_place_settings(
             ]
 
         for value in resolved:
-            if value.casefold() not in {item.casefold() for item in explicit}:
+            key = value.casefold()
+            if key not in seen:
                 explicit.append(value)
+                seen.add(key)
     return tuple(explicit)
 
 
 def add_place_to_settings(place: str) -> bool:
     """Persist every municipality resolved by a new place selector."""
     cleaned = place.strip()
-    cities, _ = pipeline_snapshot()
+    cities, _ = source_snapshot()
     if "all" in {str(item).casefold() for item in INDEX_PLACES}:
         return False
     current_explicit = explicit_place_settings(cities, INDEX_PLACES)
@@ -699,8 +907,9 @@ def add_place_to_settings(place: str) -> bool:
     if updated == INDEX_PLACES:
         return False
     write_setting_values("INDEX_PLACES", updated)
+    current_keys = {item.casefold() for item in current_explicit}
     return any(
-        value.casefold() not in {item.casefold() for item in current_explicit}
+        value.casefold() not in current_keys
         for value in requested_explicit
     )
 
@@ -721,31 +930,91 @@ def add_keyword_to_settings(keyword: str) -> bool:
     return True
 
 
-def sync_registry_with_pipeline(
+def resolve_refresh_pairs(
+    places: tuple[str, ...],
+    keywords: tuple[str, ...],
+) -> set[tuple[str, str]]:
+    """Resolve a saved refresh subset, defaulting omitted dimensions to all."""
+    cities, _ = source_snapshot()
+    configured_cities = select_configured_places(cities)
+    if configured_cities.empty:
+        raise ValueError("--refresh requires at least one saved place")
+    requested_cities = (
+        select_configured_places(cities, places)
+        if places else configured_cities
+    )
+    configured_geoids = set(configured_cities["GEOID"].astype(str))
+    requested_geoids = set(requested_cities["GEOID"].astype(str))
+    unavailable_geoids = requested_geoids.difference(configured_geoids)
+    if unavailable_geoids:
+        unavailable = requested_cities.loc[
+            requested_cities["GEOID"].astype(str).isin(unavailable_geoids)
+        ]
+        labels = ", ".join(
+            f"{row.MUNICIPALITY}, {row.STATE}"
+            for row in unavailable.itertuples(index=False)
+        )
+        raise ValueError(f"refresh place is not in the saved scope: {labels}")
+
+    configured_keywords = set(normalized_keywords(KEYWORDS))
+    if not configured_keywords:
+        raise ValueError("--refresh requires at least one saved keyword")
+    requested_keywords = (
+        set(normalized_keywords(keywords))
+        if keywords else configured_keywords
+    )
+    unavailable_keywords = requested_keywords.difference(configured_keywords)
+    if unavailable_keywords:
+        raise ValueError(
+            "refresh keyword is not in the saved scope: "
+            + ", ".join(sorted(unavailable_keywords))
+        )
+    return {
+        (geoid, keyword)
+        for geoid in requested_geoids
+        for keyword in requested_keywords
+    }
+
+
+def sync_registry_with_source(
     cities: pd.DataFrame | None = None,
     current_hash: str | None = None,
-) -> tuple[pd.DataFrame, str]:
-    """Add new CSV rows to the registry without invalidating stored places."""
+) -> tuple[pd.DataFrame, str, set[str]]:
+    """Merge live source metadata and identify removed indexed rows."""
     if cities is None or current_hash is None:
-        cities, current_hash = pipeline_snapshot()
+        cities, current_hash = source_snapshot()
     runtime_columns = [
         "GEOID", "RAG_STATUS", "INDEXED_KEYWORDS", "KEYWORD_DOCUMENT_COUNTS", "INDEXED_AT",
         "DOCUMENT_COUNT", "CHUNK_COUNT", "LAST_ERROR",
     ]
+    source_rows = cities.copy()
+    removed_geoids: set[str] = set()
     if STATUS_CSV.exists():
-        previous = pd.read_csv(STATUS_CSV, dtype={"GEOID": str})
+        previous = load_registry()
         for column in runtime_columns[1:]:
             if column not in previous.columns:
                 previous[column] = ""
-        registry = cities.merge(
+        removed_geoids.update(
+            previous.loc[
+                ~previous["GEOID"].isin(source_rows["GEOID"])
+                & pd.to_numeric(previous.get("CHUNK_COUNT", 0), errors="coerce").fillna(0).gt(0),
+                "GEOID",
+            ].astype(str)
+        )
+        registry = source_rows.merge(
             previous[runtime_columns], on="GEOID", how="left", validate="one_to_one"
         )
     else:
-        registry = cities.copy()
+        registry = source_rows.copy()
         for column in runtime_columns[1:]:
             registry[column] = ""
 
-    registry["CSV_HASH"] = current_hash
+    registry["SOURCE_HASH"] = current_hash
+    for column in (
+        "RAG_STATUS", "INDEXED_KEYWORDS", "KEYWORD_DOCUMENT_COUNTS",
+        "INDEXED_AT", "LAST_ERROR",
+    ):
+        registry[column] = registry[column].fillna("").astype(str)
     for column in ("DOCUMENT_COUNT", "CHUNK_COUNT"):
         registry[column] = pd.to_numeric(
             registry[column], errors="coerce"
@@ -766,8 +1035,8 @@ def sync_registry_with_pipeline(
         registry["KEYWORD_DOCUMENT_COUNTS"].str.strip().isin({"", "nan"}),
         "KEYWORD_DOCUMENT_COUNTS",
     ] = "{}"
-    # Preserve completed runtime states while synchronizing. The rebuild
-    # coordinator clears them immediately afterward when the CSV changed.
+    # Preserve completed runtime states while synchronizing. Only rows whose
+    # source-owned fields changed are reset below.
     has_chunks = registry["CHUNK_COUNT"].gt(0)
     has_coverage = ~registry["INDEXED_KEYWORDS"].astype(str).str.strip().isin(
         {"", "nan", "[]"}
@@ -779,16 +1048,16 @@ def sync_registry_with_pipeline(
     registry.loc[has_chunks, "RAG_STATUS"] = "fresh"
 
     registry = registry[[
-        "GEOID", "MUNICIPALITY", "STATE", "WEBSITE_URL", "CSV_HASH",
+        "GEOID", "MUNICIPALITY", "STATE", "WEBSITE_URL", "SOURCE_HASH",
         "RAG_STATUS", "INDEXED_KEYWORDS", "KEYWORD_DOCUMENT_COUNTS", "INDEXED_AT",
         "DOCUMENT_COUNT", "CHUNK_COUNT", "LAST_ERROR",
     ]]
     save_registry(registry)
-    return cities, current_hash
+    return cities, current_hash, removed_geoids
 
 
 def save_build_state(state: dict) -> None:
-    """Atomically persist the full-database rebuild flag and its dataset hash."""
+    """Atomically persist source, scope, model, and synchronization state."""
     PERSISTENT_DIR.mkdir(parents=True, exist_ok=True)
     temporary_path = BUILD_STATE_FILE.with_suffix(".tmp")
     temporary_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
@@ -796,7 +1065,7 @@ def save_build_state(state: dict) -> None:
 
 
 def load_build_state() -> dict:
-    """Read the rebuild flag; an absent or damaged file is treated as not ready."""
+    """Read synchronization state; an absent or damaged file is not ready."""
     if not BUILD_STATE_FILE.exists():
         return {}
     try:
@@ -869,46 +1138,50 @@ def count_scope_pending(cities: pd.DataFrame) -> int:
     return pending
 
 
-def clear_persistent_index(registry: pd.DataFrame) -> None:
-    """Remove stored content and reset every municipality's index metadata."""
-    if CHROMA_DIR.exists():
-        shutil.rmtree(CHROMA_DIR)
-    if DOCUMENT_CACHE_DIR.exists():
-        shutil.rmtree(DOCUMENT_CACHE_DIR)
-    EMBED_MODEL_FILE.unlink(missing_ok=True)
-    registry["RAG_STATUS"] = "missing"
-    registry["INDEXED_KEYWORDS"] = "[]"
-    registry["KEYWORD_DOCUMENT_COUNTS"] = "{}"
-    registry["INDEXED_AT"] = ""
-    registry["DOCUMENT_COUNT"] = 0
-    registry["CHUNK_COUNT"] = 0
-    registry["LAST_ERROR"] = ""
-    save_registry(registry)
-
-
-def reset_database_and_settings() -> None:
-    """Start a new empty index on the current CSV and clear both scopes."""
-    cities, current_hash = pipeline_snapshot()
-    sync_registry_with_pipeline(cities, current_hash)
-    clear_persistent_index(load_registry())
-    BUILD_STATE_FILE.unlink(missing_ok=True)
+def start_new_database() -> None:
+    """Remove generated RAG state and reset the persisted place and keyword scope."""
+    global _REGISTRY_CACHE, _REGISTRY_CACHE_KEY
+    PERSISTENT_DIR.mkdir(parents=True, exist_ok=True)
+    for path in PERSISTENT_DIR.iterdir():
+        # app.py holds this lock while main() runs. Deleting a held Unix lock
+        # file would let a second process create a new inode and bypass it.
+        if path == MAIN_LOCK_FILE:
+            continue
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    _REGISTRY_CACHE = None
+    _REGISTRY_CACHE_KEY = None
     write_setting_values("INDEX_PLACES", ())
     write_setting_values("KEYWORDS", ())
 
 
-def rebuild_database_if_needed(embed_model: str = DEFAULT_EMBED_MODEL) -> dict:
-    """Complete missing place-keyword coverage for the configured snapshot."""
-    cities, current_hash = pipeline_snapshot()
+def sync_database_if_needed(
+    embed_model: str = DEFAULT_EMBED_MODEL,
+    refresh_pairs: set[tuple[str, str]] | None = None,
+) -> dict:
+    """Incrementally synchronize configured coverage with the live source."""
+    active_refresh_pairs = refresh_pairs or set()
+    cities, current_hash = source_snapshot()
     selected_cities = select_configured_places(cities)
     if not has_index_configuration():
         selected_cities = cities.iloc[0:0].copy()
+    if active_refresh_pairs:
+        refresh_geoids = {geoid for geoid, _ in active_refresh_pairs}
+        work_cities = selected_cities.loc[
+            selected_cities["GEOID"].astype(str).isin(refresh_geoids)
+        ].copy()
+    else:
+        work_cities = selected_cities
 
     state = load_build_state()
     configured_places = list(INDEX_PLACES)
     configured_keywords = list(KEYWORDS)
     if (
-        state.get("status") == "ready"
-        and state.get("csv_hash") == current_hash
+        not active_refresh_pairs
+        and state.get("status") == "ready"
+        and state.get("source_hash") == current_hash
         and state.get("embed_model") == embed_model
         and state.get("index_places") == configured_places
         and state.get("keywords") == configured_keywords
@@ -916,26 +1189,12 @@ def rebuild_database_if_needed(embed_model: str = DEFAULT_EMBED_MODEL) -> dict:
     ):
         return state
 
-    sync_registry_with_pipeline(cities, current_hash)
-    registry = load_registry()
-
-    hash_changed = state.get("csv_hash") not in {None, current_hash}
+    _, _, removed_geoids = sync_registry_with_source(cities, current_hash)
+    source_changed = state.get("source_hash") not in {None, current_hash}
     configuration_changed = (
         state.get("index_places") != configured_places
         or state.get("keywords") != configured_keywords
     )
-
-    # A genuinely new pipeline CSV defines a new snapshot. An empty place or
-    # keyword scope also explicitly requests an empty persistent database.
-    empty_configuration = not has_index_configuration()
-    reset_to_empty = empty_configuration and (
-        CHROMA_DIR.exists() or DOCUMENT_CACHE_DIR.exists()
-        or EMBED_MODEL_FILE.exists()
-        or registry["CHUNK_COUNT"].gt(0).any()
-    )
-    if hash_changed or reset_to_empty:
-        clear_persistent_index(registry)
-        state = {}
 
     if EMBED_MODEL_FILE.exists():
         stored_model = EMBED_MODEL_FILE.read_text(encoding="utf-8").strip()
@@ -945,72 +1204,107 @@ def rebuild_database_if_needed(embed_model: str = DEFAULT_EMBED_MODEL) -> dict:
                 "Restore that model setting; existing places will not be rebuilt automatically."
             )
 
-    pending_count = count_scope_pending(selected_cities)
+    # Rows removed from the source cannot be resolved again, so their orphaned
+    # vectors and pair manifests are removed without recrawling other content.
+    if removed_geoids and CHROMA_DIR.exists():
+        vector_store = open_vector_store(embed_model)
+        for geoid in removed_geoids:
+            stored = vector_store._collection.get(where={"geoid": geoid}, include=[])
+            ids = stored.get("ids", [])
+            if ids:
+                vector_store.delete(ids=ids)
+    if removed_geoids and PAIR_MANIFEST_FILE.exists():
+        pair_manifest = load_pair_manifest()
+        for geoid in removed_geoids:
+            pair_manifest.pop(geoid, None)
+        save_pair_manifest(pair_manifest)
+
+    pending_count = (
+        len(active_refresh_pairs)
+        if active_refresh_pairs else count_scope_pending(work_cities)
+    )
     started_at = (
         utc_now()
-        if hash_changed or configuration_changed
+        if source_changed or configuration_changed
         else (state.get("started_at") or utc_now())
     )
     save_build_state({
         "status": "building",
-        "csv_hash": current_hash,
+        "source_hash": current_hash,
         "embed_model": embed_model,
         "index_places": configured_places,
         "keywords": configured_keywords,
         "started_at": started_at,
         "updated_at": utc_now(),
-        "municipalities_total": len(selected_cities),
+        "municipalities_total": len(work_cities),
         "municipalities_pending": pending_count,
+        "refresh_pairs": [f"{geoid}|{keyword}" for geoid, keyword in sorted(active_refresh_pairs)],
     })
-    print(
-        f"Updating keyword coverage for {pending_count:,} of "
-        f"{len(selected_cities):,} selected municipalities."
-    )
+    if active_refresh_pairs:
+        print(
+            f"Refreshing {len(active_refresh_pairs):,} place-keyword pair(s) "
+            f"across {len(work_cities):,} municipalities."
+        )
+    else:
+        print(
+            f"Updating keyword coverage for {pending_count:,} of "
+            f"{len(work_cities):,} selected municipalities."
+        )
 
     summary = {"failed": 0}
-    if not selected_cities.empty:
+    if not work_cities.empty:
         try:
-            _, summary = ensure_scope_indexed(selected_cities, embed_model=embed_model)
+            with WorkingIndicator() as progress:
+                _, summary = ensure_scope_indexed(
+                    work_cities,
+                    embed_model=embed_model,
+                    refresh_pairs=active_refresh_pairs,
+                    progress=progress,
+                )
         except BaseException:
             save_build_state({
                 "status": "failed",
-                "csv_hash": current_hash,
+                "source_hash": current_hash,
                 "embed_model": embed_model,
                 "index_places": configured_places,
                 "keywords": configured_keywords,
                 "started_at": started_at,
                 "updated_at": utc_now(),
-                "municipalities_total": len(selected_cities),
-                "municipalities_pending": count_scope_pending(selected_cities),
+                "municipalities_total": len(work_cities),
+                "municipalities_pending": (
+                    len(active_refresh_pairs)
+                    if active_refresh_pairs else count_scope_pending(work_cities)
+                ),
             })
             raise
 
-    remaining = count_scope_pending(selected_cities)
+    remaining = 0 if active_refresh_pairs else count_scope_pending(work_cities)
     final_status = "ready" if remaining == 0 else "failed"
     final_state = {
         "status": final_status,
-        "csv_hash": current_hash,
+        "source_hash": current_hash,
         "embed_model": embed_model,
         "index_places": configured_places,
         "keywords": configured_keywords,
         "started_at": started_at,
         "updated_at": utc_now(),
         "completed_at": utc_now() if remaining == 0 else "",
-        "municipalities_total": len(selected_cities),
+        "municipalities_total": len(work_cities),
         "municipalities_pending": remaining,
         "municipalities_failed_this_run": summary["failed"],
+        "refresh_pairs": [f"{geoid}|{keyword}" for geoid, keyword in sorted(active_refresh_pairs)],
     }
     save_build_state(final_state)
     if remaining:
         raise RuntimeError(
             f"The persistent database is incomplete: {remaining:,} municipalities "
-            "failed or remain missing. Run app.py --update to retry them."
+            "failed or remain missing. Run the same --place/--keyword command to retry them."
         )
     return final_state
 
 
 def verify_database_ready(embed_model: str = DEFAULT_EMBED_MODEL) -> None:
-    """Require at least one usable notebook-built municipality database."""
+    """Require at least one usable municipality database."""
     if not has_index_configuration():
         raise RuntimeError(
             "INDEX_PLACES and KEYWORDS must both contain a value. Add them with "
@@ -1026,8 +1320,8 @@ def verify_database_ready(embed_model: str = DEFAULT_EMBED_MODEL) -> None:
     ).any()
     if not ready:
         raise RuntimeError(
-            "Persistent_db has no usable embeddings. Run every cell in "
-            "Analysis Notebooks/USCityURL_Dataset.ipynb or run: python app.py --update"
+            "Persistent_db has no usable embeddings. Add a place and keyword, for example: "
+            "python app.py --place \"Orlando, Florida\" --keyword flood"
         )
 
 
@@ -1075,6 +1369,46 @@ def require_keyword_context(
     return filtered, scope_label, missing_context
 
 
+def find_mentioned_municipalities(
+    question: str,
+    registry: pd.DataFrame,
+    allowed_names: set[str] | None = None,
+) -> list[str]:
+    """Find municipality names with one cached regex instead of 12,000 scans."""
+    global _PLACE_MATCHER, _PLACE_MATCHER_KEY, _PLACE_NAMES
+    names = registry["MUNICIPALITY"].dropna().astype(str).unique().tolist()
+    source_hashes = registry.get("SOURCE_HASH", pd.Series(dtype=str)).dropna()
+    source_key = str(source_hashes.iloc[0]) if not source_hashes.empty else "legacy"
+    matcher_key = (source_key, len(names))
+    if _PLACE_MATCHER_KEY != matcher_key:
+        names = sorted(names, key=len, reverse=True)
+        _PLACE_NAMES = {name.casefold(): name for name in names}
+        alternatives = "|".join(re.escape(name) for name in names)
+        _PLACE_MATCHER = re.compile(
+            rf"(?<!\w)(?:{alternatives})(?!\w)", re.IGNORECASE
+        )
+        _PLACE_MATCHER_KEY = matcher_key
+
+    allowed_casefold = (
+        {name.casefold() for name in allowed_names}
+        if allowed_names is not None else None
+    )
+    matches: list[str] = []
+    for match in _PLACE_MATCHER.finditer(question) if _PLACE_MATCHER else ():
+        key = match.group(0).casefold()
+        if allowed_casefold is not None and key not in allowed_casefold:
+            continue
+        name = _PLACE_NAMES[key]
+        if name not in matches:
+            matches.append(name)
+    return matches
+
+
+def warm_scope_resolver() -> None:
+    """Build the municipality matcher before the first interactive question."""
+    find_mentioned_municipalities("", load_registry())
+
+
 def resolve_scope(question: str) -> tuple[pd.DataFrame, str, list[str]]:
     """Resolve a question against every municipality already stored in Chroma."""
     registry = load_registry()
@@ -1083,23 +1417,10 @@ def resolve_scope(question: str) -> tuple[pd.DataFrame, str, list[str]]:
         usable, ["GEOID", "MUNICIPALITY", "STATE", "WEBSITE_URL"]
     ].copy()
     if cities.empty:
-        raise ValueError("No current municipalities are indexed. Run app.py --update.")
+        raise ValueError("No current municipalities are indexed. Add a place and keyword.")
 
-    all_cities = pd.read_csv(PIPELINE_CSV, dtype={"GEOID": str})
-    # The audit includes municipalities excluded from the pipeline (for
-    # example, blocked sites). Recognizing them prevents unrelated indexed
-    # municipalities from being used when the requested place has no context.
-    audit_places = pd.read_csv(AUDIT_CSV, dtype=str).rename(columns={
-        "municipality": "MUNICIPALITY",
-        "state": "STATE",
-    })
-    known_places = pd.concat(
-        [
-            all_cities[["MUNICIPALITY", "STATE"]],
-            audit_places[["MUNICIPALITY", "STATE"]],
-        ],
-        ignore_index=True,
-    ).dropna().drop_duplicates()
+    all_cities = registry[["GEOID", "MUNICIPALITY", "STATE", "WEBSITE_URL"]].copy()
+    known_places = all_cities[["MUNICIPALITY", "STATE"]].dropna().drop_duplicates()
     configured_geoids = set(select_configured_places(all_cities)["GEOID"].astype(str))
     question_text = question.casefold()
     mentioned_states = [
@@ -1113,13 +1434,10 @@ def resolve_scope(question: str) -> tuple[pd.DataFrame, str, list[str]]:
         selected_state = mentioned_states[0]
         state_matches = cities.loc[cities["STATE"].eq(selected_state)].copy()
         all_state_matches = known_places.loc[known_places["STATE"].eq(selected_state)]
-        municipality_names = sorted(
-            all_state_matches["MUNICIPALITY"].dropna().unique(), key=len, reverse=True
+        municipality_names = set(all_state_matches["MUNICIPALITY"].dropna().astype(str))
+        mentioned_municipalities = find_mentioned_municipalities(
+            question_text, registry, municipality_names
         )
-        mentioned_municipalities = [
-            name for name in municipality_names
-            if re.search(rf"(?<!\w){re.escape(name.casefold())}(?!\w)", question_text)
-        ]
         if len(mentioned_municipalities) == 1:
             selected_city = state_matches.loc[
                 state_matches["MUNICIPALITY"].eq(mentioned_municipalities[0])
@@ -1138,16 +1456,12 @@ def resolve_scope(question: str) -> tuple[pd.DataFrame, str, list[str]]:
             raise ValueError(f"No context is available for {selected_state}.")
         return require_keyword_context(question, state_matches, selected_state)
 
-    municipality_names = sorted(
-        known_places["MUNICIPALITY"].dropna().unique(), key=len, reverse=True
-    )
     configured_keyword_roots = set(normalized_keywords(KEYWORDS))
     mentioned_municipalities = [
-        name for name in municipality_names
-        if re.search(rf"(?<!\w){re.escape(name.casefold())}(?!\w)", question_text)
+        name for name in find_mentioned_municipalities(question_text, registry)
         # A bare place name identical to a configured keyword is interpreted as
         # the topic. "Hurricane, Utah" is still resolved in the state branch.
-        and keyword_root(name) not in configured_keyword_roots
+        if keyword_root(name) not in configured_keyword_roots
     ]
     if len(mentioned_municipalities) == 1:
         municipality = mentioned_municipalities[0]
@@ -1175,8 +1489,8 @@ def resolve_scope(question: str) -> tuple[pd.DataFrame, str, list[str]]:
     return require_keyword_context(question, cities.copy(), "all indexed municipalities")
 
 
-def verify_ollama_model(model_name: str) -> None:
-    """Start Ollama when needed, then require the requested local model."""
+def verify_ollama_models(*model_names: str) -> None:
+    """Start Ollama when needed, then verify all models with one subprocess."""
     try:
         result = subprocess.run(
             ["ollama", "list"], capture_output=True, text=True, check=True
@@ -1216,9 +1530,14 @@ def verify_ollama_model(model_name: str) -> None:
     installed = {
         line.split()[0] for line in result.stdout.splitlines()[1:] if line.split()
     }
-    if model_name not in installed and f"{model_name}:latest" not in installed:
+    missing = [
+        model_name for model_name in model_names
+        if model_name not in installed and f"{model_name}:latest" not in installed
+    ]
+    if missing:
         raise RuntimeError(
-            f"Ollama model '{model_name}' is not installed. Run: ollama pull {model_name}"
+            "Missing Ollama model(s): " + ", ".join(missing) + ". Run: "
+            + " && ".join(f"ollama pull {model_name}" for model_name in missing)
         )
 
 
@@ -1247,7 +1566,10 @@ def open_vector_store(embed_model: str = DEFAULT_EMBED_MODEL) -> Chroma:
     )
 
 
-def make_chunks(city: dict, documents: list[dict]) -> tuple[list[Document], list[str]]:
+def make_chunks(
+    city: dict,
+    documents: list[dict],
+) -> tuple[list[Document], list[str], list[list[str]]]:
     """Split extracted documents while preserving source and freshness metadata."""
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=CHUNK_SIZE,
@@ -1258,8 +1580,10 @@ def make_chunks(city: dict, documents: list[dict]) -> tuple[list[Document], list
     indexed_at = utc_now()
     chunks: list[Document] = []
     chunk_ids: list[str] = []
+    document_chunk_ids: list[list[str]] = []
 
     for document in documents:
+        current_document_ids: list[str] = []
         source_document = Document(
             page_content=f"{document['title']}\n\n{document['text']}",
             metadata={
@@ -1281,10 +1605,13 @@ def make_chunks(city: dict, documents: list[dict]) -> tuple[list[Document], list
                 str(chunk.metadata.get("start_index", 0)),
                 str(chunk_number),
             ])
+            chunk_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
             chunks.append(chunk)
-            chunk_ids.append(hashlib.sha256(identity.encode("utf-8")).hexdigest())
+            chunk_ids.append(chunk_id)
+            current_document_ids.append(chunk_id)
+        document_chunk_ids.append(current_document_ids)
 
-    return chunks, chunk_ids
+    return chunks, chunk_ids, document_chunk_ids
 
 
 def embed_chunks(chunks: list[Document], embed_model: str) -> list[list[float]]:
@@ -1323,9 +1650,13 @@ def upsert_preembedded(
 def ensure_scope_indexed(
     cities: pd.DataFrame,
     embed_model: str = DEFAULT_EMBED_MODEL,
+    refresh_pairs: set[tuple[str, str]] | None = None,
+    progress: WorkingIndicator | None = None,
 ) -> tuple[Chroma, dict]:
     """Crawl and embed municipalities in parallel, then serialize Chroma writes."""
+    active_refresh_pairs = refresh_pairs or set()
     registry = load_registry()
+    pair_manifest = load_pair_manifest()
     vector_store = open_vector_store(embed_model)
 
     registry_by_geoid = registry.set_index("GEOID", drop=False)
@@ -1335,7 +1666,15 @@ def ensure_scope_indexed(
         if geoid not in registry_by_geoid.index:
             raise ValueError(f"GEOID {geoid} is missing from the current registry.")
         row = registry_by_geoid.loc[geoid].to_dict()
-        crawl_keywords, coverage_to_add = keyword_work(row)
+        forced_keywords = tuple(sorted(
+            keyword for pair_geoid, keyword in active_refresh_pairs
+            if pair_geoid == geoid
+        ))
+        if active_refresh_pairs:
+            crawl_keywords = forced_keywords
+            coverage_to_add = forced_keywords
+        else:
+            crawl_keywords, coverage_to_add = keyword_work(row)
         if coverage_to_add:
             pending.append((city, crawl_keywords, coverage_to_add))
 
@@ -1360,15 +1699,19 @@ def ensure_scope_indexed(
         documents, errors = crawl_municipality(
             str(city["WEBSITE_URL"]), crawl_keywords
         )
+        document_tokens = [
+            tuple(
+                tuple(keyword_root(str(value)).split())
+                for value in (document["url"], document["title"], document["text"])
+            )
+            for document in documents
+        ]
         document_counts = {
             keyword: sum(
-                keyword_matches(
-                    (keyword,),
-                    document["url"],
-                    document["title"],
-                    document["text"],
+                keyword_phrases_match(
+                    _keyword_phrases((keyword,)), tokens
                 )
-                for document in documents
+                for tokens in document_tokens
             )
             for keyword in coverage_to_add
             if keyword != ALL_KEYWORDS_MARKER
@@ -1378,11 +1721,23 @@ def ensure_scope_indexed(
         if not documents:
             return (
                 city, coverage_to_add, document_counts, documents, errors,
-                [], [], [],
+                [], [], [], {keyword: set() for keyword in coverage_to_add},
             )
-        chunks, chunk_ids = make_chunks(city, documents)
+        chunks, chunk_ids, document_chunk_ids = make_chunks(city, documents)
         if not chunks:
             raise RuntimeError("The extracted documents produced no chunks.")
+        pair_chunk_ids: dict[str, set[str]] = {}
+        for keyword in coverage_to_add:
+            if keyword == ALL_KEYWORDS_MARKER:
+                pair_chunk_ids[keyword] = set(chunk_ids)
+                continue
+            phrases = _keyword_phrases((keyword,))
+            pair_chunk_ids[keyword] = {
+                chunk_id
+                for tokens, ids in zip(document_tokens, document_chunk_ids)
+                if keyword_phrases_match(phrases, tokens)
+                for chunk_id in ids
+            }
         new_indexes = [
             index for index, chunk_id in enumerate(chunk_ids)
             if chunk_id not in existing_ids
@@ -1392,18 +1747,27 @@ def ensure_scope_indexed(
         vectors = embed_chunks(chunks, embed_model) if chunks else []
         return (
             city, coverage_to_add, document_counts, documents, errors,
-            chunks, chunk_ids, vectors,
+            chunks, chunk_ids, vectors, pair_chunk_ids,
         )
 
-    existing_ids_by_geoid = {
-        str(city["GEOID"]): set(
-            vector_store._collection.get(
-                where={"geoid": str(city["GEOID"])},
-                include=[],
-            ).get("ids", [])
-        )
-        for city, _, _ in pending
-    }
+    existing_ids_by_geoid: dict[str, set[str]] = {}
+    for city, _, _ in pending:
+        geoid = str(city["GEOID"])
+        if int(registry_by_geoid.loc[geoid]["CHUNK_COUNT"]) == 0:
+            existing_ids_by_geoid[geoid] = set()
+        else:
+            existing_ids_by_geoid[geoid] = set(
+                vector_store._collection.get(
+                    where={"geoid": geoid}, include=[]
+                ).get("ids", [])
+            )
+
+        # Databases created before pair manifests conservatively associate
+        # existing chunks with every recorded keyword. A later --new build
+        # establishes exact membership without duplicating embeddings.
+        city_manifest = pair_manifest.setdefault(geoid, {})
+        for keyword in indexed_keywords(registry_by_geoid.loc[geoid]):
+            city_manifest.setdefault(keyword, set(existing_ids_by_geoid[geoid]))
 
     with ThreadPoolExecutor(max_workers=MAX_MUNICIPALITY_WORKERS) as executor:
         futures = {
@@ -1423,17 +1787,24 @@ def ensure_scope_indexed(
             try:
                 (
                     city, coverage, document_counts, documents, errors,
-                    chunks, chunk_ids, vectors,
+                    chunks, chunk_ids, vectors, pair_chunk_ids,
                 ) = future.result()
                 new_chunk_ids = chunk_ids
-                # Additive updates upsert only the new keyword result. Existing
-                # municipality chunks are never replaced or deleted.
+                # Reuse unchanged IDs, embed new chunks, then remove only stale
+                # chunks no longer referenced by any saved keyword pair.
                 upsert_preembedded(
                     vector_store,
                     chunks,
                     new_chunk_ids,
                     vectors,
                 )
+
+                city_manifest = pair_manifest.setdefault(geoid, {})
+                delete_ids = replace_pair_chunk_memberships(
+                    city_manifest, pair_chunk_ids
+                )
+                if delete_ids:
+                    vector_store.delete(ids=sorted(delete_ids))
 
                 municipality_mask = registry["GEOID"].eq(geoid)
                 previous_coverage = indexed_keywords(
@@ -1444,8 +1815,9 @@ def ensure_scope_indexed(
                 )
                 updated_coverage = sorted(previous_coverage.union(coverage))
                 previous_counts.update(document_counts)
-                stored = vector_store._collection.get(where={"geoid": geoid}, include=[])
-                stored_count = len(stored.get("ids", []))
+                stored_count = len(
+                    existing_ids_by_geoid[geoid].union(new_chunk_ids).difference(delete_ids)
+                )
                 registry.loc[municipality_mask, "RAG_STATUS"] = (
                     "fresh" if stored_count > 0 else "empty"
                 )
@@ -1458,13 +1830,13 @@ def ensure_scope_indexed(
                 registry.loc[municipality_mask, "CHUNK_COUNT"] = stored_count
                 registry.loc[municipality_mask, "LAST_ERROR"] = ""
                 if documents:
-                    print(
+                    message = (
                         f"Indexed {city['MUNICIPALITY']}, {city['STATE']}: "
                         f"{len(documents)} documents, {len(chunks)} new chunks, "
                         f"{len(errors)} crawl warnings."
                     )
                 else:
-                    print(
+                    message = (
                         f"No keyword matches for {city['MUNICIPALITY']}, "
                         f"{city['STATE']}; recorded zero matches and kept "
                         f"{stored_count} existing chunks."
@@ -1480,8 +1852,7 @@ def ensure_scope_indexed(
                 )
                 updated_counts = keyword_document_counts(previous_row)
                 updated_counts.update({keyword: 0 for keyword in requested_coverage})
-                stored = vector_store._collection.get(where={"geoid": geoid}, include=[])
-                stored_count = len(stored.get("ids", []))
+                stored_count = len(existing_ids_by_geoid.get(geoid, set()))
                 registry.loc[municipality_mask, "RAG_STATUS"] = (
                     "fresh" if stored_count > 0 else "unavailable"
                 )
@@ -1494,14 +1865,23 @@ def ensure_scope_indexed(
                 registry.loc[municipality_mask, "INDEXED_AT"] = utc_now()
                 registry.loc[municipality_mask, "CHUNK_COUNT"] = stored_count
                 registry.loc[municipality_mask, "LAST_ERROR"] = f"{type(error).__name__}: {error}"
-                print(
+                message = (
                     f"Could not index {city['MUNICIPALITY']}, {city['STATE']}: "
                     f"{error} Recorded unavailable context and continuing."
                 )
 
-            print(f"Prepared {completed:,} of {len(pending):,} required municipalities.")
+            prepared_message = (
+                f"Prepared {completed:,} of {len(pending):,} required municipalities."
+            )
+            if progress:
+                progress.write(message)
+                progress.write(prepared_message)
+            else:
+                print(message)
+                print(prepared_message)
             if completed % REGISTRY_SAVE_INTERVAL == 0 or completed == len(pending):
                 save_registry(registry)
+                save_pair_manifest(pair_manifest)
 
     return vector_store, summary
 
