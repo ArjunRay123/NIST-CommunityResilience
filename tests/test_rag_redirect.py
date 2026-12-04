@@ -42,6 +42,95 @@ class WorkingIndicatorTests(unittest.TestCase):
         self.assertIn("Working..", rendered)
         self.assertIn("Working...", rendered)
 
+    def test_stop_is_safe_before_context_exit(self) -> None:
+        output = InteractiveBuffer()
+
+        with rag.WorkingIndicator(interval=0.01, stream=output) as progress:
+            progress.stop()
+
+        rendered = output.getvalue()
+        self.assertIn("Working.", rendered)
+
+
+class AnswerPromptTests(unittest.TestCase):
+    def test_regular_question_uses_only_compact_base_prompt(self) -> None:
+        messages = rag.build_answer_messages(
+            "Orlando, Florida",
+            "Flood evidence.",
+            "What flood resources are documented?",
+            broad_scope=False,
+        )
+
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0].content, rag.BASE_ANSWER_PROMPT)
+        self.assertNotIn(rag.PLANNING_ANSWER_PROMPT, [message.content for message in messages])
+        self.assertIn("Orlando, Florida", messages[-1].content)
+
+    def test_explicit_plan_request_keeps_full_planning_prompt(self) -> None:
+        messages = rag.build_answer_messages(
+            "Orlando, Florida",
+            "Flood evidence.",
+            "Create a flood resilience plan for Orlando.",
+            broad_scope=False,
+        )
+
+        self.assertEqual(len(messages), 3)
+        self.assertEqual(messages[1].content, rag.PLANNING_ANSWER_PROMPT)
+        self.assertIn("1. Scope and context", messages[1].content)
+        self.assertIn("8. Evidence gaps and next steps", messages[1].content)
+
+        for question in (
+            "Draft a plan for hurricane recovery.",
+            "Provide a community resilience plan.",
+            "Design a flood mitigation plan for Orlando.",
+        ):
+            with self.subTest(question=question):
+                self.assertTrue(rag.question_requests_plan(question))
+
+    def test_question_about_existing_plan_does_not_request_generated_plan(self) -> None:
+        self.assertFalse(
+            rag.question_requests_plan("Does Orlando have an adopted resilience plan?")
+        )
+
+    def test_broad_question_adds_only_broad_scope_instruction(self) -> None:
+        messages = rag.build_answer_messages(
+            "Florida",
+            "Evidence from several cities.",
+            "Compare documented flood resources.",
+            broad_scope=True,
+        )
+
+        self.assertEqual(len(messages), 3)
+        self.assertEqual(messages[1].content, rag.BROAD_SCOPE_ANSWER_PROMPT)
+
+    def test_answer_streams_with_passed_reusable_client(self) -> None:
+        vector_store = Mock()
+        vector_store.similarity_search.return_value = [
+            rag.Document(
+                page_content="Flood evidence.",
+                metadata={"url": "https://orlando.example/flood", "geoid": "1"},
+            )
+        ]
+        cities = pd.DataFrame([{"GEOID": "1"}])
+        llm = Mock()
+        llm.stream.return_value = [Mock(content="Flood "), Mock(content="response.")]
+        streamed: list[str] = []
+
+        answer, sources = rag.answer_question(
+            vector_store,
+            cities,
+            "Orlando, Florida",
+            "What is documented?",
+            llm=llm,
+            on_token=streamed.append,
+        )
+
+        self.assertEqual(answer, "Flood response.")
+        self.assertEqual(streamed, ["Flood ", "response."])
+        self.assertEqual(sources, ["https://orlando.example/flood"])
+        llm.stream.assert_called_once()
+        llm.invoke.assert_not_called()
+
 
 class OfficialHomepageRedirectTests(unittest.TestCase):
     def test_redirect_resolution_is_not_specific_to_tampa(self) -> None:

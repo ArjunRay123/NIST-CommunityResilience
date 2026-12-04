@@ -99,7 +99,9 @@ The notebook downloads the [UScityURL source data](https://github.com/caimeng2/U
 - Crawls run across municipalities and pages concurrently within the configured connection limits. The default four page workers per municipality performed better than eight in the measured Orlando workflow and is less aggressive toward municipal servers.
 - Text is embedded in batches of 128. Benchmarks with 224 representative chunks showed no material benefit from larger batches, so the bounded value is retained.
 - Chroma receives precomputed vectors in bounded batches. Existing chunk IDs prevent unchanged text from being embedded again.
-- Ollama installation and both required models are checked with one subprocess call. Models remain loaded for the configured keep-alive period.
+- Ollama installation and both required models are checked with one subprocess call. One chat client is reused for the interactive session, and both models remain loaded for the configured keep-alive period.
+- Ordinary questions use a compact evidence-grounding prompt. The full resilience-planning instructions are added only when the user explicitly requests a plan, and broad-scope synthesis instructions are added only for multi-municipality questions.
+- Generated answers stream to the terminal as they are produced instead of waiting for the complete response.
 - Plain `python app.py` performs no source download or crawl. Question time consists of scope resolution, Chroma retrieval, and local answer generation.
 
 Live website speed varies with municipal servers, redirects, rate limits, document sizes, and the requested scope. Raising worker counts cannot guarantee a faster run and may cause throttling.

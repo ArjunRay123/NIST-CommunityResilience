@@ -18,6 +18,7 @@ from rag import (
     add_keyword_to_settings,
     add_place_to_settings,
     answer_question,
+    create_chat_model,
     has_index_configuration,
     open_vector_store,
     resolve_refresh_pairs,
@@ -120,6 +121,7 @@ def main() -> None:
         verify_database_ready(DEFAULT_EMBED_MODEL)
     vector_store = open_vector_store(DEFAULT_EMBED_MODEL)
     warm_scope_resolver()
+    llm = create_chat_model(DEFAULT_LLM_MODEL)
 
     print("Persistent database is current. Ask a question, or type 'exit'.")
 
@@ -138,15 +140,30 @@ def main() -> None:
         for place in missing_context:
             print(f"No context available for {place}; skipping it.")
         print(f"Geographic scope: {scope_label} ({len(cities):,} municipalities)")
-        with WorkingIndicator():
+        answer_started = False
+        indicator = WorkingIndicator()
+
+        def stream_token(token: str) -> None:
+            nonlocal answer_started
+            if not answer_started:
+                indicator.stop()
+                print("\nAnswer:")
+                answer_started = True
+            print(token, end="", flush=True)
+
+        with indicator:
             answer, sources = answer_question(
                 vector_store,
                 cities,
                 scope_label,
                 question,
-                llm_model=DEFAULT_LLM_MODEL,
+                llm=llm,
+                on_token=stream_token,
             )
-        print(f"\nAnswer:\n{answer}")
+        if answer_started:
+            print()
+        else:
+            print(f"\nAnswer:\n{answer}")
         if sources:
             print("\nRetrieved sources:")
             for url in sources:

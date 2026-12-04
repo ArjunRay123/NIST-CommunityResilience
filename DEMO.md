@@ -29,9 +29,9 @@ At the prompt, try:
 What flood-related information, maps, and resources does Orlando provide?
 ```
 
-The assistant retrieves Orlando-specific excerpts, generates an answer from those excerpts, and prints the source URLs. Type `exit` to stop.
+The assistant retrieves Orlando-specific excerpts, streams an answer from those excerpts as it is generated, and then prints the source URLs. Type `exit` to stop.
 
-During crawling, embedding, retrieval, or answer generation, the terminal displays an animated `Working.`, `Working..`, `Working...` status so a long operation is visibly active. Completed municipality progress remains printed above the animation.
+During crawling, embedding, or retrieval, the terminal displays an animated `Working.`, `Working..`, `Working...` status so a long operation is visibly active. During answer generation, streamed text replaces the indicator as soon as the first response token arrives. Completed municipality progress remains printed above the animation.
 
 ## 3. Reuse the Saved Database
 
