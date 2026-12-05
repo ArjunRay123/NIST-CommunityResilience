@@ -24,8 +24,8 @@ COLLECTION_NAME = "uscityurl_municipal_content"
 
 # Use () to select nothing. Use ("all",) to disable keyword filtering.
 # Multiple named keywords use OR matching.
-INDEX_PLACES = ('Orlando, Florida',)
-KEYWORDS = ('flood',)
+INDEX_PLACES = ()
+KEYWORDS = ()
 
 # Local Ollama models
 DEFAULT_EMBED_MODEL = "embeddinggemma"
